@@ -39,12 +39,13 @@ All noise is generated on-device. Ambient loops are decoded once and cached for 
 
 ## Features
 
-- **Sound mixing** -- combine any number of sources with individual volume sliders
+- **Sound mixing** -- combine any number of sources with individual volume sliders; the selection is remembered, so Play starts last night's mix
+- **Volume** -- sound goes out on the alarm stream; the in-app slider and the volume keys (while the app is open) control it
 - **Sleep timer** -- set up to 8 hours, countdown visible in the header
-- **Background playback** -- runs as a foreground service, keeps playing when you leave the app
+- **Background playback** -- runs as a foreground service, keeps playing when you leave the app; swipe it out of recents to close it completely
 - **Dark UI** -- designed for bedtime use
 - **Offline** -- everything runs locally, no network calls
-- **Tiny footprint** -- under 10 MB APK, minimal battery drain
+- **Light on the device** -- low CPU and memory use while playing, minimal battery drain (the APK is ~46 MB because the ambient loops ship inside it)
 
 ---
 
@@ -57,10 +58,10 @@ Download the latest APK from [Releases](https://github.com/Liddo-kun/chromatone/
 ```sh
 git clone https://github.com/Liddo-kun/chromatone.git
 cd chromatone
-./gradlew assembleRelease
+SLEEPYTONE_KEYSTORE=/path/to/release.jks SLEEPYTONE_KEY_PASSWORD=... ./gradlew assembleRelease
 ```
 
-The signed APK is output to the project root as `chromatone-release.apk`.
+The signed APK is output to the project root as `chromatone-release.apk`. The keystore is not part of the repository; its key alias is `sleepytone`. Android only installs an update over an existing copy if both are signed with the same key, so keep the keystore somewhere safe.
 
 ---
 
@@ -68,7 +69,8 @@ The signed APK is output to the project root as `chromatone-release.apk`.
 
 - No analytics, no tracking, no network code
 - No data leaves your device
-- Only requires audio, notification, and backup permissions
+- Only requires foreground-service and notification permissions
+- Opted out of Android backup: a backup pass kills the app mid-playback, and the settings are trivial to redo
 - Open source -- review the code anytime
 
 ---

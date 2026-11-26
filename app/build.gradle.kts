@@ -12,18 +12,22 @@ android {
         applicationId = "com.fuseforge.chromatone"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 6
+        versionName = "1.4.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // The release key is kept outside the repository. To build a signed release:
+    //   SLEEPYTONE_KEYSTORE=/path/to/release.jks SLEEPYTONE_KEY_PASSWORD=... ./gradlew assembleRelease
     signingConfigs {
         create("release") {
-            storeFile = file("../chromatone-release.jks")
-            storePassword = "chromatone123"
-            keyAlias = "chromatone"
-            keyPassword = "chromatone123"
+            System.getenv("SLEEPYTONE_KEYSTORE")?.let { keystore ->
+                storeFile = file(keystore)
+                storePassword = System.getenv("SLEEPYTONE_KEY_PASSWORD")
+                keyAlias = "sleepytone"
+                keyPassword = System.getenv("SLEEPYTONE_KEY_PASSWORD")
+            }
         }
     }
     buildTypes {

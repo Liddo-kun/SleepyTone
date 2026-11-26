@@ -2,9 +2,12 @@ package com.fuseforge.chromatone
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -19,9 +22,11 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,21 +36,28 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.fuseforge.chromatone.ui.theme.*
+import java.util.Locale
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val mainViewModel: MainViewModel by viewModels()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Playback is on the alarm stream, so that is what the volume keys should adjust here.
+        volumeControlStream = AudioManager.STREAM_ALARM
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
             }
         }
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
         setContent {
             SleepyToneTheme {
                 Scaffold(
@@ -57,29 +69,33 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        mainViewModel.refreshAlarmVolume()
+    }
 }
+
+private const val TIMER_STEP_MINUTES = 15
 
 private fun formatTime(totalSeconds: Int): String {
     val hrs = totalSeconds / 3600
     val mins = (totalSeconds % 3600) / 60
     val secs = totalSeconds % 60
-    return String.format("%02d:%02d:%02d", hrs, mins, secs)
+    return String.format(Locale.US, "%02d:%02d:%02d", hrs, mins, secs)
 }
 
 @Composable
 fun MainScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val volumes by viewModel.soundVolumes.observeAsState(emptyMap())
     val sources by viewModel.sourceOrder.observeAsState(ALL_SOUND_SOURCES)
+    val saved by viewModel.savedVolumes.observeAsState(emptyMap())
     val isPlaying by viewModel.isPlaying.observeAsState(false)
-    val timerMinutes by viewModel.timerMinutes.observeAsState(null)
+    val timerMinutes by viewModel.timerMinutes.observeAsState(0)
     val remainingSeconds by viewModel.remainingSeconds.observeAsState(null)
-    val context = LocalContext.current
+    val alarmVolume by viewModel.alarmVolume.observeAsState(viewModel.alarmVolumeRange.first)
+    val alarmVolumeRange = viewModel.alarmVolumeRange
     var showInfoDialog by remember { mutableStateOf(false) }
-    var sliderPosition by remember { mutableStateOf((timerMinutes ?: 0) / 15f) }
-
-    LaunchedEffect(Unit) {
-        viewModel.setAppContext(context)
-    }
 
     Box(
         modifier = modifier
@@ -125,22 +141,30 @@ fun MainScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
             }
 
             // Sound grid
-            val saved by viewModel.savedVolumesLive.observeAsState(emptyMap())
             SoundGrid(
                 sources = sources,
                 volumes = volumes,
                 savedVolumes = saved,
                 onToggle = { viewModel.toggleSound(it) },
                 onVolumeChange = { source, volume -> viewModel.setVolume(source, volume) },
+                onVolumeChangeFinished = { viewModel.saveVolumes() },
                 onMoveToTop = { viewModel.moveToTop(it) },
                 modifier = Modifier.weight(1f)
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            // The play button starts whatever is switched on; with nothing on it has nothing to do.
+            val canPlay = isPlaying || volumes.isNotEmpty()
+            Text(
+                text = if (canPlay) "" else "SELECT A SOUND",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+            )
 
             // Play/Pause button
             IconButton(
                 onClick = { viewModel.togglePlayback() },
+                enabled = canPlay,
                 modifier = Modifier
                     .size(64.dp)
                     .clip(CircleShape)
@@ -152,44 +176,63 @@ fun MainScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                 Icon(
                     imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                     contentDescription = if (isPlaying) "Pause" else "Play",
-                    tint = if (isPlaying) Accent else TextPrimary,
+                    tint = when {
+                        isPlaying -> Accent
+                        canPlay -> TextPrimary
+                        else -> TextMuted
+                    },
                     modifier = Modifier.size(32.dp)
                 )
             }
 
-            // Timer
+            // Volume and sleep timer
             Column(
                 modifier = Modifier
+                    .widthIn(max = 560.dp)
                     .fillMaxWidth()
                     .padding(horizontal = 24.dp, vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Slider(
-                    value = (remainingSeconds?.div(60f)?.div(15f)) ?: sliderPosition,
-                    onValueChange = {
-                        sliderPosition = it
-                        val minutes = (it * 15).toInt().coerceAtMost(480)
-                        viewModel.setTimer(minutes)
-                        if (minutes > 0 && isPlaying) {
-                            viewModel.startTimer()
-                        }
-                    },
-                    valueRange = 0f..32f,
-                    steps = 31,
-                    colors = SliderDefaults.colors(
-                        thumbColor = Accent,
-                        activeTrackColor = Accent,
-                        inactiveTrackColor = TextMuted.copy(alpha = 0.3f),
-                        activeTickColor = Color.Transparent,
-                        inactiveTickColor = Color.Transparent
+                val sliderColors = SliderDefaults.colors(
+                    thumbColor = Accent,
+                    activeTrackColor = Accent,
+                    inactiveTrackColor = TextMuted.copy(alpha = 0.3f),
+                    activeTickColor = Color.Transparent,
+                    inactiveTickColor = Color.Transparent
+                )
+                if (alarmVolumeRange.last > alarmVolumeRange.first) {
+                    ControlRow(
+                        icon = Icons.AutoMirrored.Filled.VolumeUp,
+                        description = "Alarm volume",
+                        label = "$alarmVolume/${alarmVolumeRange.last}"
+                    ) {
+                        Slider(
+                            value = alarmVolume.toFloat(),
+                            onValueChange = { viewModel.setAlarmVolume(it.roundToInt()) },
+                            valueRange = alarmVolumeRange.first.toFloat()..alarmVolumeRange.last.toFloat(),
+                            steps = alarmVolumeRange.last - alarmVolumeRange.first - 1,
+                            colors = sliderColors,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                val timerSeconds = remainingSeconds ?: (timerMinutes * 60)
+                ControlRow(
+                    icon = Icons.Filled.Timer,
+                    description = "Sleep timer",
+                    label = if (timerSeconds > 0) formatTime(timerSeconds) else "\u221E"
+                ) {
+                    Slider(
+                        value = timerSeconds / 60f / TIMER_STEP_MINUTES,
+                        onValueChange = {
+                            viewModel.setTimer(it.roundToInt() * TIMER_STEP_MINUTES)
+                        },
+                        valueRange = 0f..(MAX_TIMER_MINUTES / TIMER_STEP_MINUTES).toFloat(),
+                        steps = MAX_TIMER_MINUTES / TIMER_STEP_MINUTES - 1,
+                        colors = sliderColors,
+                        modifier = Modifier.weight(1f)
                     )
-                )
-                val seconds = remainingSeconds ?: ((sliderPosition * 15).toInt() * 60).takeIf { it > 0 }
-                Text(
-                    text = if (seconds != null && seconds > 0) formatTime(seconds) else "\u221E",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
+                }
             }
             Spacer(modifier = Modifier.height(8.dp))
         }
@@ -211,6 +254,38 @@ fun MainScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     }
 }
 
+/** One labelled slider of the bottom controls: icon, slider, current value. */
+@Composable
+private fun ControlRow(
+    icon: ImageVector,
+    description: String,
+    label: String,
+    slider: @Composable RowScope.() -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = TextSecondary,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        slider()
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(72.dp)
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SoundGrid(
@@ -219,11 +294,13 @@ fun SoundGrid(
     savedVolumes: Map<String, Float>,
     onToggle: (SoundSource) -> Unit,
     onVolumeChange: (SoundSource, Float) -> Unit,
+    onVolumeChangeFinished: () -> Unit,
     onMoveToTop: (SoundSource) -> Unit,
     modifier: Modifier = Modifier
 ) {
     LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
+        // Two columns on a phone, as many as fit on a tablet.
+        columns = GridCells.Adaptive(minSize = 140.dp),
         contentPadding = PaddingValues(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -289,6 +366,7 @@ fun SoundGrid(
                     Slider(
                         value = volume,
                         onValueChange = { onVolumeChange(source, it) },
+                        onValueChangeFinished = onVolumeChangeFinished,
                         valueRange = 0f..1f,
                         modifier = Modifier.fillMaxWidth().height(24.dp),
                         colors = SliderDefaults.colors(

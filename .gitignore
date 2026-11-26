@@ -18,7 +18,9 @@ PRIVACY_POLICY.md
 DESIGN_PRINCIPLES.md
 DEVELOPMENT_PRINCIPLES.md
 
-# Ignore app build outputs
+# Ignore app build outputs and signing keys
+*.apk
+*.jks
 app/build/
 app/debug/
 app/release/

@@ -17,26 +17,29 @@ class Biquad private constructor(
     private var y1 = 0.0
     private var y2 = 0.0
 
-    fun processInPlace(buffer: DoubleArray) {
-        for (i in buffer.indices) {
-            val x0 = buffer[i]
-            val y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-            x2 = x1; x1 = x0
-            y2 = y1; y1 = y0
-            buffer[i] = y0
-        }
-    }
-
-    fun processInterleaved(buffer: DoubleArray, channel: Int, channelCount: Int) {
+    /**
+     * Filters one channel of an interleaved buffer in place. The samples are 32-bit, but the
+     * filter's own memory stays 64-bit: with a cutoff as low as the mixer's, 32-bit rounding
+     * errors would circulate in it and come out as low-frequency noise.
+     */
+    fun processInterleaved(buffer: FloatArray, channel: Int, channelCount: Int) {
+        var x1 = x1
+        var x2 = x2
+        var y1 = y1
+        var y2 = y2
         var i = channel
         while (i < buffer.size) {
-            val x0 = buffer[i]
+            val x0 = buffer[i].toDouble()
             val y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
             x2 = x1; x1 = x0
             y2 = y1; y1 = y0
-            buffer[i] = y0
+            buffer[i] = y0.toFloat()
             i += channelCount
         }
+        this.x1 = x1
+        this.x2 = x2
+        this.y1 = y1
+        this.y2 = y2
     }
 
     fun reset() {

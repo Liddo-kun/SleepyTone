@@ -1,5 +1,6 @@
 package com.fuseforge.chromatone
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,221 +8,294 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.fuseforge.chromatone.audio.Biquad
-import com.fuseforge.chromatone.audio.NoiseGenerator
+import androidx.core.app.ServiceCompat
+import androidx.lifecycle.Observer
+import com.fuseforge.chromatone.audio.Mixer
 import com.fuseforge.chromatone.audio.NoisePlayer
-import com.fuseforge.chromatone.audio.PcmDecoder
-import kotlinx.coroutines.*
+import kotlin.system.exitProcess
 
+/**
+ * Owns playback. It is in the foreground from the first play until it is stopped: playing, or
+ * paused with a notification to resume from. It never restarts on its own, because Android does
+ * not let a service that was restarted in the background go back to the foreground.
+ *
+ * Audio is only produced while it is playing and at least one sound is switched on. Playing with
+ * every sound switched off keeps the session (and its sleep timer) going, but closes the audio
+ * output until a sound is switched on again.
+ */
 class NoiseForegroundService : Service() {
     companion object {
-        const val CHANNEL_ID = "chromatone_playback"
-        const val NOTIFICATION_ID = 1
         const val ACTION_PLAY = "com.fuseforge.chromatone.PLAY"
         const val ACTION_PAUSE = "com.fuseforge.chromatone.PAUSE"
         const val ACTION_STOP = "com.fuseforge.chromatone.STOP"
-        const val ACTION_SYNC = "com.fuseforge.chromatone.SYNC"
-        const val MASTER_GAIN = 0.8
 
-        @Volatile
-        var activeNoises: Map<SoundSource, Float> = emptyMap()
+        private const val TAG = "NoiseService"
+        private const val CHANNEL_ID = "chromatone_playback"
+        private const val NOTIFICATION_ID = 1
+
+        /** A silent session that nobody returns to should not hold on to the foreground forever. */
+        private const val SILENT_TIMEOUT_MS = 10 * 60_000L
     }
 
-    private var noisePlayer: NoisePlayer? = null
-    private var mixBuffer: DoubleArray? = null
-    private var resultBuffer: ShortArray? = null
-    private val highPassL = Biquad.highPass(40.0, 48000.0)
-    private val highPassR = Biquad.highPass(40.0, 48000.0)
-    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private lateinit var store: MixStore
+    private lateinit var mixer: Mixer
+    private val handler = Handler(Looper.getMainLooper())
 
-    @Volatile
-    private var pcmBuffers: Map<String, ShortArray> = emptyMap()
-    private val pcmPositions = mutableMapOf<String, Int>()
-    private val decoding = mutableSetOf<String>()
+    private var playing = false
+    private var player: NoisePlayer? = null // runs only while there is something to hear
+    private var foreground = false
+    private var shownNotification: Pair<Boolean, String>? = null
+    private var timerDeadline = 0L
+    private var exitWhenDestroyed = false
+
+    private val mixObserver = Observer<Map<SoundSource, Float>> { mix ->
+        if (foreground) {
+            mixer.sync(mix)
+            updatePlayer()
+            refreshNotification()
+        }
+    }
+    private val timerObserver = Observer<Int> { restartCountdown() }
+    private val silentTimeout = Runnable { shutdown() }
+
+    private val countdownTick = object : Runnable {
+        override fun run() {
+            val millisLeft = timerDeadline - SystemClock.elapsedRealtime()
+            if (millisLeft <= 0) {
+                shutdown()
+                PlaybackState.timerMinutes.value = 0
+                return
+            }
+            PlaybackState.remainingSeconds.value = ((millisLeft + 999) / 1000).toInt()
+            handler.postDelayed(this, (millisLeft - 1) % 1000 + 1)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
+        store = MixStore.get(this)
+        mixer = Mixer(this) { store.snapshot }
         createNotificationChannel()
+        store.mix.observeForever(mixObserver)
+        PlaybackState.timerMinutes.observeForever(timerObserver)
     }
-
-    private val isPlaying: Boolean
-        get() = noisePlayer?.isPlaying ?: false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PLAY -> handlePlay()
-            ACTION_PAUSE -> handlePause()
-            ACTION_STOP -> handleStop()
-            ACTION_SYNC -> syncAmbientBuffers()
-            else -> if (!isPlaying) handlePlay()
+            ACTION_PLAY -> play()
+            ACTION_PAUSE -> pause()
+            else -> shutdown()
         }
-        startForeground(NOTIFICATION_ID, buildNotification(isPlaying))
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun handlePlay() {
-        noisePlayer?.stop()
-        NoiseGenerator.reset()
-        highPassL.reset()
-        highPassR.reset()
-        noisePlayer = NoisePlayer { bufferSize ->
-            mixNoiseBuffers(bufferSize)
+    /** Swiping the app out of recents closes it for good: no sound, no notification, no process. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        exitWhenDestroyed = true
+        shutdown()
+    }
+
+    override fun onDestroy() {
+        store.mix.removeObserver(mixObserver)
+        PlaybackState.timerMinutes.removeObserver(timerObserver)
+        handler.removeCallbacksAndMessages(null)
+        stopPlayer()
+        mixer.close()
+        PlaybackState.isPlaying.value = false
+        PlaybackState.remainingSeconds.value = null
+        super.onDestroy()
+        if (exitWhenDestroyed) exitUnlessReopened()
+    }
+
+    private fun play() {
+        if (playing) return
+        playing = true
+        if (!enterForeground()) {
+            shutdown()
+            return
         }
-        noisePlayer?.start()
-        syncAmbientBuffers()
-        updateNotification()
+        mixer.sync(store.snapshot)
+        updatePlayer()
+        PlaybackState.isPlaying.value = true
+        restartCountdown()
     }
 
-    private fun handlePause() {
-        if (!isPlaying) return
-        noisePlayer?.stop()
-        noisePlayer = null
-        updateNotification()
+    private fun pause() {
+        if (!playing) {
+            if (!foreground) shutdown()
+            return
+        }
+        playing = false
+        updatePlayer()
+        PlaybackState.isPlaying.value = false
+        restartCountdown()
+        refreshNotification()
     }
 
-    private fun handleStop() {
-        noisePlayer?.stop()
-        noisePlayer = null
-        pcmBuffers = emptyMap()
-        pcmPositions.clear()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+    /**
+     * Runs the audio output while there is something to hear and closes it otherwise. A session
+     * left silent, whether paused or playing with every sound switched off, ends after a while.
+     */
+    private fun updatePlayer() {
+        handler.removeCallbacks(silentTimeout)
+        if (!playing || store.snapshot.isEmpty()) {
+            stopPlayer()
+            handler.postDelayed(silentTimeout, SILENT_TIMEOUT_MS)
+        } else if (player == null) {
+            mixer.reset()
+            player = NoisePlayer(mixer::render) { failed ->
+                handler.post { if (player === failed) shutdown() }
+            }.also { it.start() }
+        }
+    }
+
+    private fun shutdown() {
+        handler.removeCallbacksAndMessages(null)
+        playing = false
+        stopPlayer()
+        mixer.release()
+        PlaybackState.isPlaying.value = false
+        PlaybackState.remainingSeconds.value = null
+        if (foreground) {
+            foreground = false
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
         stopSelf()
     }
 
-    private fun syncAmbientBuffers() {
-        val noises = activeNoises
-        val activeKeys = noises.keys.filterIsInstance<AmbientSound>().map { it.key }.toSet()
+    private fun stopPlayer() {
+        player?.stop()
+        player = null
+    }
 
-        pcmPositions.keys.removeAll { it !in activeKeys }
+    /** The sleep timer runs only while playing, and starts over whenever it is set or resumed. */
+    private fun restartCountdown() {
+        handler.removeCallbacks(countdownTick)
+        val minutes = PlaybackState.timerMinutes.value ?: 0
+        if (!playing || minutes <= 0) {
+            PlaybackState.remainingSeconds.value = null
+            return
+        }
+        timerDeadline = SystemClock.elapsedRealtime() + minutes * 60_000L
+        countdownTick.run()
+    }
 
-        for ((source, volume) in noises) {
-            if (source !is AmbientSound || volume <= 0f) continue
-            val key = source.key
-            if (key in pcmBuffers || key in decoding) continue
-            decoding.add(key)
-            val resId = source.rawResId
-            serviceScope.launch {
-                val decoded = PcmDecoder.decode(this@NoiseForegroundService, key, resId)
-                pcmBuffers = pcmBuffers + (key to decoded)
-                decoding.remove(key)
-            }
+    private fun exitUnlessReopened() {
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        handler.post {
+            if (activityManager.appTasks.isEmpty()) exitProcess(0)
         }
     }
 
-    private fun mixNoiseBuffers(frameCount: Int): ShortArray {
-        val stereoSize = frameCount * 2
-        val noises = activeNoises
-        if (noises.isEmpty()) return ShortArray(stereoSize)
+    // --- Notification ---
 
-        var mixed = mixBuffer
-        if (mixed == null || mixed.size != stereoSize) {
-            mixed = DoubleArray(stereoSize)
-            mixBuffer = mixed
+    private fun enterForeground(): Boolean {
+        val content = notificationContent()
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         } else {
-            mixed.fill(0.0)
+            0
         }
-
-        var hasActive = false
-
-        // Mix generated noise (stereo interleaved)
-        for ((source, volume) in noises) {
-            if (source !is GeneratedNoise || volume <= 0f) continue
-            hasActive = true
-            val scaledVolume = volume.toDouble() * volume.toDouble()
-            val buffer = NoiseGenerator.getNoiseBuffer(source.noiseType, frameCount)
-            for (i in 0 until stereoSize) {
-                mixed[i] += buffer[i].toDouble() * scaledVolume
-            }
+        return try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(content), type)
+            foreground = true
+            shownNotification = content
+            true
+        } catch (e: RuntimeException) {
+            // Android 12+ throws ForegroundServiceStartNotAllowedException for a background start.
+            Log.w(TAG, "Not allowed to start playback from the background", e)
+            false
         }
-
-        // Mix ambient PCM loops (stereo interleaved, frame-level position tracking)
-        val buffers = pcmBuffers
-        for ((source, volume) in noises) {
-            if (source !is AmbientSound || volume <= 0f) continue
-            val pcm = buffers[source.key] ?: continue
-            if (pcm.size < 2) continue
-            hasActive = true
-            val scaledVolume = volume.toDouble() * volume.toDouble()
-            val pcmFrames = pcm.size / 2
-            var pos = pcmPositions.getOrPut(source.key) { 0 }
-            for (i in 0 until frameCount) {
-                mixed[i * 2]     += pcm[pos * 2].toDouble()     * scaledVolume
-                mixed[i * 2 + 1] += pcm[pos * 2 + 1].toDouble() * scaledVolume
-                pos++
-                if (pos >= pcmFrames) pos = 0
-            }
-            pcmPositions[source.key] = pos
-        }
-
-        if (!hasActive) return ShortArray(stereoSize)
-
-        highPassL.processInterleaved(mixed, 0, 2)
-        highPassR.processInterleaved(mixed, 1, 2)
-
-        var result = resultBuffer
-        if (result == null || result.size != stereoSize) {
-            result = ShortArray(stereoSize)
-            resultBuffer = result
-        }
-        for (i in 0 until stereoSize) {
-            result[i] = (mixed[i] * MASTER_GAIN)
-                .coerceIn(Short.MIN_VALUE.toDouble(), Short.MAX_VALUE.toDouble())
-                .toInt().toShort()
-        }
-        return result
     }
 
-    private fun updateNotification() {
+    private fun refreshNotification() {
+        if (!foreground) return
+        val content = notificationContent()
+        if (content == shownNotification) return
+        shownNotification = content
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, buildNotification(isPlaying))
+        manager.notify(NOTIFICATION_ID, buildNotification(content))
     }
 
-    private fun buildNotification(isPlaying: Boolean): Notification {
-        val activeNames = activeNoises.filter { it.value > 0f }.keys
-            .joinToString(", ") { it.displayName }
-        val contentText = if (isPlaying && activeNames.isNotEmpty())
-            "Playing $activeNames"
-        else if (isPlaying)
-            "Playing"
-        else
-            "Paused"
+    private fun notificationContent(): Pair<Boolean, String> {
+        val names = store.snapshot.keys.joinToString(", ") { it.displayName }
+        val text = when {
+            !playing -> "Paused"
+            names.isEmpty() -> "No sounds selected"
+            else -> names
+        }
+        return playing to text
+    }
 
-        val playPauseAction = if (isPlaying) {
+    private fun buildNotification(content: Pair<Boolean, String>): Notification {
+        val (playing, text) = content
+        val playPauseAction = if (playing) {
             NotificationCompat.Action(
                 android.R.drawable.ic_media_pause,
                 "Pause",
-                getPendingIntent(ACTION_PAUSE)
+                servicePendingIntent(ACTION_PAUSE)
             )
         } else {
             NotificationCompat.Action(
                 android.R.drawable.ic_media_play,
                 "Play",
-                getPendingIntent(ACTION_PLAY)
+                servicePendingIntent(ACTION_PLAY)
             )
         }
         val stopAction = NotificationCompat.Action(
             android.R.drawable.ic_menu_close_clear_cancel,
             "Stop",
-            getPendingIntent(ACTION_STOP)
+            servicePendingIntent(ACTION_STOP)
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("SleepyTone")
-            .setContentText(contentText)
-            .setSmallIcon(android.R.drawable.ic_lock_silent_mode)
+            .setContentText(text)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentIntent(openAppPendingIntent())
             .addAction(playPauseAction)
             .addAction(stopAction)
-            .setOngoing(isPlaying)
+            .setOngoing(playing)
             .setOnlyAlertOnce(true)
-            .build()
+            .setShowWhen(false)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+        // Dismissing the paused notification ends the session; while playing it only hides it.
+        if (!playing) builder.setDeleteIntent(servicePendingIntent(ACTION_STOP))
+        return builder.build()
     }
 
-    private fun getPendingIntent(action: String): PendingIntent {
+    private fun servicePendingIntent(action: String): PendingIntent {
         val intent = Intent(this, NoiseForegroundService::class.java).apply { this.action = action }
-        return PendingIntent.getService(this, action.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return PendingIntent.getService(
+            this,
+            action.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun openAppPendingIntent(): PendingIntent {
+        // A plain explicit intent; the activity is singleTop, so this returns to the open app.
+        // Anything that looks like a launcher query (getLaunchIntentForPackage, or MAIN/LAUNCHER
+        // on the intent itself) raises a "read installed apps" prompt on Lenovo's ZUI.
+        val intent = Intent(this, MainActivity::class.java)
+            .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return PendingIntent.getActivity(
+            this,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 
     private fun createNotificationChannel() {
@@ -232,14 +306,5 @@ class NoiseForegroundService : Service() {
         )
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(channel)
-    }
-
-    override fun onDestroy() {
-        serviceScope.cancel()
-        noisePlayer?.stop()
-        noisePlayer = null
-        pcmBuffers = emptyMap()
-        pcmPositions.clear()
-        super.onDestroy()
     }
 }

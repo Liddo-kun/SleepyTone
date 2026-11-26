@@ -5,135 +5,162 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 
 object PcmDecoder {
-    private const val CACHE_VERSION = 2
+    private const val CACHE_VERSION = 3
+    private const val CACHE_PREFIX = "pcm_v"
     private const val TARGET_SAMPLE_RATE = 48000
+    private const val BYTES_PER_FRAME = 4 // 16-bit stereo
+    private const val CODEC_TIMEOUT_US = 10_000L
 
-    fun decode(context: Context, key: String, rawResId: Int): ShortArray {
-        return readCache(context, key) ?: decodeAndCache(context, key, rawResId)
-    }
+    private val decodeLock = Any()
 
-    private fun readCache(context: Context, key: String): ShortArray? {
-        val file = cacheFile(context, key)
-        if (!file.exists()) return null
-        val bytes = file.readBytes()
-        val shortArray = ShortArray(bytes.size / 2)
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shortArray)
-        return shortArray
-    }
-
-    private fun decodeAndCache(context: Context, key: String, rawResId: Int): ShortArray {
-        val result = decodeFromCodec(context, rawResId)
-        val dir = cacheDir(context)
-        dir.mkdirs()
-        val bytes = ByteArray(result.size * 2)
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(result)
-        cacheFile(context, key).writeBytes(bytes)
-        return result
-    }
-
-    private fun cacheDir(context: Context): File {
-        return File(context.filesDir, "pcm_v$CACHE_VERSION")
-    }
-
-    private fun cacheFile(context: Context, key: String): File {
-        return File(cacheDir(context), "$key.pcm")
-    }
-
-    private fun decodeFromCodec(context: Context, rawResId: Int): ShortArray {
-        val afd = context.resources.openRawResourceFd(rawResId)
-        val extractor = MediaExtractor()
-        extractor.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-        afd.close()
-
-        var audioTrackIndex = -1
-        for (i in 0 until extractor.trackCount) {
-            val format = extractor.getTrackFormat(i)
-            if (format.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
-                audioTrackIndex = i
-                break
+    /**
+     * Returns the file that holds a loop as interleaved little-endian 16-bit stereo PCM at 48 kHz,
+     * decoding the resource into the cache first if that has not been done yet. The loops are
+     * played from these files: a few long ones are more than an app may keep on its Java heap.
+     */
+    fun load(context: Context, key: String, rawResId: Int): File {
+        val file = File(cacheDir(context), "$key.pcm")
+        synchronized(decodeLock) {
+            if (file.length() < BYTES_PER_FRAME) {
+                removeOldCaches(context)
+                decodeToFile(context, rawResId, file)
             }
         }
-        extractor.selectTrack(audioTrackIndex)
+        return file
+    }
 
-        val format = extractor.getTrackFormat(audioTrackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-        val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+    private fun cacheDir(context: Context) = File(context.filesDir, "$CACHE_PREFIX$CACHE_VERSION")
 
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
+    private fun removeOldCaches(context: Context) {
+        val current = cacheDir(context).name
+        context.filesDir.listFiles()
+            ?.filter { it.isDirectory && it.name.startsWith(CACHE_PREFIX) && it.name != current }
+            ?.forEach { it.deleteRecursively() }
+    }
 
-        val chunks = mutableListOf<ShortArray>()
-        var totalSamples = 0
-        val bufferInfo = MediaCodec.BufferInfo()
-        var inputDone = false
+    /**
+     * Decodes straight to disk. The data goes to a temporary file that is renamed into place at
+     * the end, so a process killed mid-decode cannot leave a cut-off loop behind as the cache.
+     */
+    private fun decodeToFile(context: Context, rawResId: Int, target: File) {
+        val dir = target.parentFile ?: throw IOException("No cache directory for $target")
+        dir.mkdirs()
+        val temp = File(dir, "${target.name}.tmp")
 
-        while (true) {
-            if (!inputDone) {
-                val inputIndex = codec.dequeueInputBuffer(0)
-                if (inputIndex >= 0) {
-                    val inputBuffer = codec.getInputBuffer(inputIndex)!!
-                    val sampleSize = extractor.readSampleData(inputBuffer, 0)
-                    if (sampleSize < 0) {
-                        codec.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        inputDone = true
-                    } else {
-                        codec.queueInputBuffer(inputIndex, 0, sampleSize, extractor.sampleTime, 0)
-                        extractor.advance()
-                    }
-                }
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            context.resources.openRawResourceFd(rawResId).use { afd ->
+                extractor.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
             }
+            val track = (0 until extractor.trackCount).firstOrNull { index ->
+                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+                    ?.startsWith("audio/") == true
+            } ?: throw IOException("No audio track in resource $rawResId")
+            extractor.selectTrack(track)
 
-            val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 0)
-            if (outputIndex >= 0) {
-                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                    codec.releaseOutputBuffer(outputIndex, false)
-                    break
-                }
-                val outputBuffer = codec.getOutputBuffer(outputIndex)!!
-                outputBuffer.position(bufferInfo.offset)
-                outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                val shortBuffer = outputBuffer.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                val samples = ShortArray(shortBuffer.remaining())
-                shortBuffer.get(samples)
+            val inputFormat = extractor.getTrackFormat(track)
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME)
+                ?: throw IOException("No MIME type in resource $rawResId")
+            var channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
 
-                val stereoSamples = if (channels == 1) {
-                    ShortArray(samples.size * 2).also { out ->
-                        for (i in samples.indices) {
-                            out[i * 2] = samples[i]
-                            out[i * 2 + 1] = samples[i]
+            val decoder = MediaCodec.createDecoderByType(mime).also { codec = it }
+            decoder.configure(inputFormat, null, null, 0)
+            decoder.start()
+
+            FileOutputStream(temp).use { stream ->
+                val out = stream.channel
+                val info = MediaCodec.BufferInfo()
+                var inputDone = false
+                var outputDone = false
+                while (!outputDone) {
+                    if (!inputDone) {
+                        val inputIndex = decoder.dequeueInputBuffer(CODEC_TIMEOUT_US)
+                        if (inputIndex >= 0) {
+                            val inputBuffer = decoder.getInputBuffer(inputIndex)
+                                ?: throw IOException("Decoder returned no input buffer")
+                            val size = extractor.readSampleData(inputBuffer, 0)
+                            if (size < 0) {
+                                decoder.queueInputBuffer(
+                                    inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                decoder.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
                         }
                     }
-                } else {
-                    samples
+
+                    val outputIndex = decoder.dequeueOutputBuffer(info, CODEC_TIMEOUT_US)
+                    if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val outputFormat = decoder.outputFormat
+                        channels = outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        sampleRate = outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    } else if (outputIndex >= 0) {
+                        if (info.size > 0) {
+                            val outputBuffer = decoder.getOutputBuffer(outputIndex)
+                                ?: throw IOException("Decoder returned no output buffer")
+                            outputBuffer.position(info.offset)
+                            outputBuffer.limit(info.offset + info.size)
+                            writeStereo(out, outputBuffer, channels)
+                        }
+                        decoder.releaseOutputBuffer(outputIndex, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                            outputDone = true
+                        }
+                    }
                 }
-                chunks.add(stereoSamples)
-                totalSamples += stereoSamples.size
-
-                codec.releaseOutputBuffer(outputIndex, false)
             }
-        }
 
-        codec.stop()
-        codec.release()
-        extractor.release()
-
-        val result = ShortArray(totalSamples)
-        var offset = 0
-        for (chunk in chunks) {
-            chunk.copyInto(result, offset)
-            offset += chunk.size
+            if (sampleRate != TARGET_SAMPLE_RATE) resampleFile(temp, sampleRate)
+            if (!temp.renameTo(target)) throw IOException("Could not move $temp to $target")
+        } finally {
+            try {
+                codec?.stop()
+            } catch (_: IllegalStateException) {
+            }
+            codec?.release()
+            extractor.release()
+            temp.delete()
         }
+    }
 
-        if (sampleRate != TARGET_SAMPLE_RATE) {
-            return resample(result, sampleRate, TARGET_SAMPLE_RATE)
+    /** Writes decoder output (native-endian 16-bit PCM) as stereo, doubling mono up. */
+    private fun writeStereo(out: FileChannel, pcm: ByteBuffer, channels: Int) {
+        if (channels == 2) {
+            while (pcm.hasRemaining()) out.write(pcm)
+            return
         }
-        return result
+        val samples = pcm.order(ByteOrder.nativeOrder()).asShortBuffer()
+        val frames = samples.remaining() / channels
+        val stereo = ByteBuffer.allocate(frames * BYTES_PER_FRAME).order(ByteOrder.LITTLE_ENDIAN)
+        for (frame in 0 until frames) {
+            val left = samples.get(frame * channels)
+            val right = if (channels > 1) samples.get(frame * channels + 1) else left
+            stereo.putShort(left)
+            stereo.putShort(right)
+        }
+        stereo.flip()
+        while (stereo.hasRemaining()) out.write(stereo)
+    }
+
+    private fun resampleFile(file: File, fromRate: Int) {
+        val bytes = file.readBytes()
+        val input = ShortArray(bytes.size / 2)
+        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(input)
+        val output = resample(input, fromRate, TARGET_SAMPLE_RATE)
+        val outBytes = ByteBuffer.allocate(output.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+        outBytes.asShortBuffer().put(output)
+        file.writeBytes(outBytes.array())
     }
 
     private fun resample(input: ShortArray, fromRate: Int, toRate: Int): ShortArray {
